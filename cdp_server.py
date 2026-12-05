@@ -267,7 +267,11 @@ def _write_state(profile: str, state: dict[str, Any]) -> None:
 
 def _alive(pid: str, started: float) -> bool:
     with suppress(psutil.Error, ValueError):
-        return psutil.Process(int(pid)).create_time() == started
+        process = psutil.Process(int(pid))
+        return (
+            process.create_time() == started
+            and process.status() != psutil.STATUS_ZOMBIE
+        )
     return False
 
 
