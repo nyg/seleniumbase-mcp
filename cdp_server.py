@@ -12,8 +12,10 @@ CAPTCHA checkboxes via CDP functions.
 Reference:
 github.com/seleniumbase/SeleniumBase/blob/master/help_docs/cdp_mode_methods.md
 
-Model: One persistent `sb_cdp.Chrome` session per server process.
+Model: One persistent browser session per server process.
 Call start_browser once; drive it with the other tools; then close_browser.
+Sessions of several server processes that ask for the same profile share
+one Chrome: each session works in its own tabs, grouped in its own tab group.
 
 Selectors:
 - CSS selectors are preferred. (All tools that take selectors support CSS.)
@@ -66,12 +68,17 @@ those (title is still provided). See the per-tool comments below.
 from __future__ import annotations
 import asyncio
 import atexit
+import json
 import mycdp
 import os
+import psutil
 import re
+import subprocess
 import sys
 import time
-from contextlib import suppress
+import urllib.request
+from contextlib import contextmanager, nullcontext, suppress
+from filelock import FileLock
 from functools import wraps
 from pathlib import Path
 from typing import Any, Literal
@@ -90,6 +97,10 @@ CACHE_DIR.mkdir(parents=True, exist_ok=True)
 os.chdir(CACHE_DIR)
 
 from seleniumbase import sb_cdp  # noqa: E402
+from seleniumbase.undetected.cdp_driver import cdp_util  # noqa: E402
+from seleniumbase.undetected.cdp_driver.connection import (  # noqa: E402
+    Connection,
+)
 
 mcp = MCPServer("seleniumbase-cdp")
 
@@ -99,8 +110,68 @@ PROFILES_DIR = (
     / "profiles"
 )
 DEFAULT_PROFILE = "default"
+BROWSERS_DIR = CACHE_DIR / "browsers"
+EXTENSION_DIR = CACHE_DIR / "tab-groups-extension"
+EXTENSION_WORKER = "seleniumbase-mcp-tab-groups.js"
+EXTENSION_FILES = {
+    "manifest.json": json.dumps(
+        {
+            "manifest_version": 3,
+            "name": "SeleniumBase MCP tab groups",
+            "version": "1.0",
+            "permissions": ["debugger", "tabGroups", "tabs"],
+            "background": {"service_worker": EXTENSION_WORKER},
+        },
+        indent=2,
+    ),
+    EXTENSION_WORKER: """\
+setInterval(() => chrome.runtime.getPlatformInfo(), 20000);
+
+const COLORS = [
+  "blue", "red", "yellow", "green", "pink", "purple", "cyan", "orange", "grey",
+];
+
+async function tabIds(targetIds) {
+  const targets = await chrome.debugger.getTargets();
+  return targets
+    .filter((target) => targetIds.includes(target.id) && target.tabId)
+    .map((target) => target.tabId);
+}
+
+self.groupTabs = async (targetIds, groupId, title) => {
+  const tabs = await tabIds(targetIds);
+  if (!tabs.length) return groupId;
+  if (groupId !== null) {
+    try {
+      return await chrome.tabs.group({ groupId, tabIds: tabs });
+    } catch {}
+  }
+  const groups = await chrome.tabGroups.query({});
+  const used = new Set(groups.map((group) => group.color));
+  const color =
+    COLORS.find((c) => !used.has(c)) ?? COLORS[groups.length % COLORS.length];
+  const id = await chrome.tabs.group({ tabIds: tabs });
+  await chrome.tabGroups.update(id, { title, color });
+  return id;
+};
+
+self.closeGroups = async (groupIds) => {
+  const tabs = await chrome.tabs.query({});
+  const ids = tabs
+    .filter((tab) => groupIds.includes(tab.groupId))
+    .map((tab) => tab.id);
+  if (ids.length) await chrome.tabs.remove(ids);
+};
+""",
+}
+SESSION = str(os.getpid())
+SESSION_STARTED = psutil.Process().create_time()
 
 _sb: sb_cdp.CDPMethods | None = None
+_profile: str | None = None
+_tab_ids: list[str] = []
+_group_id: int | None = None
+_locks: dict[str, FileLock] = {}
 
 
 def _get_sb() -> sb_cdp.CDPMethods:
@@ -110,47 +181,388 @@ def _get_sb() -> sb_cdp.CDPMethods:
     return _sb
 
 
-def _launch(url: str | None, kwargs: dict[str, Any]) -> sb_cdp.CDPMethods:
-    sb = sb_cdp.Chrome(url, **kwargs)
+def _run(sb: sb_cdp.CDPMethods, coro, timeout: float | None = None):
+    return sb.loop.run_until_complete(asyncio.wait_for(coro, timeout))
+
+
+@contextmanager
+def _chrome_outliving_server():
+    # SeleniumBase starts Chrome as an asyncio subprocess of this server:
+    # asyncio kills it once its subprocess transport is garbage collected,
+    # and a Ctrl+C or group kill aimed at this server also reaches it. A
+    # Chrome that other sessions use must outlive this server, so start it
+    # with Popen, in a session of its own (POSIX).
+    original = asyncio.create_subprocess_exec
+
+    async def create_subprocess_exec(program, *args, **kwargs):
+        return subprocess.Popen(
+            [program, *args], start_new_session=True, **kwargs
+        )
+
+    asyncio.create_subprocess_exec = create_subprocess_exec
+    try:
+        yield
+    finally:
+        asyncio.create_subprocess_exec = original
+
+
+def _launch(
+    url: str | None, kwargs: dict[str, Any], shared: bool = False
+) -> sb_cdp.CDPMethods:
+    with _chrome_outliving_server() if shared else nullcontext():
+        sb = sb_cdp.Chrome(url, **kwargs)
     if not kwargs["headless"]:
         sb.maximize()
     return sb
 
 
-def _chrome_running(sb: sb_cdp.CDPMethods) -> bool:
-    # One loop tick lets asyncio record a Chrome exit before reading it.
-    sb.loop.run_until_complete(asyncio.sleep(0))
-    return not sb.driver.stopped
+def _launch_with_retry(
+    url: str | None, kwargs: dict[str, Any], shared: bool = False
+) -> sb_cdp.CDPMethods:
+    try:
+        return _launch(url, kwargs, shared)
+    except Exception:
+        # Retry once if the first launch attempt fails.
+        # (A retry helped when testing on Glama's MCP Inspector.)
+        # If it fails again, then we'll raise the error from
+        # the 2nd attempt. (The first error doesn't matter here.)
+        _stop_launched_chrome(kwargs.get("user_data_dir"))
+        return _launch(url, kwargs, shared)
+
+
+def _stop_launched_chrome(user_data_dir: str | None) -> None:
+    """Stop the Chrome that a failed launch left running on a profile.
+
+    It holds the profile, so another Chrome launched on that profile would
+    hand over to it and exit.
+    """
+    if not user_data_dir:
+        return
+    flag = f"--user-data-dir={os.path.abspath(user_data_dir)}"
+    browsers = []
+    for child in psutil.Process().children():
+        with suppress(psutil.Error):
+            if flag in child.cmdline():
+                child.terminate()
+                browsers.append(child)
+    psutil.wait_procs(browsers, timeout=5)
+
+
+def _attach(state: dict[str, Any], url: str | None) -> sb_cdp.CDPMethods:
+    """Connect to a running Chrome and open this session's first tab."""
+    loop = asyncio.new_event_loop()
+    driver = cdp_util.start_sync(
+        host=state["host"], port=state["port"], loop=loop
+    )
+    page = loop.run_until_complete(
+        driver.get(url or "about:blank", new_tab=True)
+    )
+    with suppress(Exception):
+        loop.run_until_complete(asyncio.wait_for(page.wait(), timeout=30))
+    return sb_cdp.CDPMethods(loop, page, driver)
+
+
+def _lock(profile: str) -> FileLock:
+    if profile not in _locks:
+        BROWSERS_DIR.mkdir(parents=True, exist_ok=True)
+        _locks[profile] = FileLock(BROWSERS_DIR / f"{profile}.lock")
+    return _locks[profile]
+
+
+def _state_path(profile: str) -> Path:
+    return BROWSERS_DIR / f"{profile}.json"
+
+
+def _read_state(profile: str) -> dict[str, Any]:
+    with suppress(Exception):
+        return json.loads(_state_path(profile).read_text())
+    return {}
+
+
+def _write_state(profile: str, state: dict[str, Any]) -> None:
+    path = _state_path(profile)
+    temporary = path.with_suffix(f".{SESSION}.tmp")
+    temporary.write_text(json.dumps(state, indent=2))
+    temporary.replace(path)
+
+
+def _alive(pid: str, started: float) -> bool:
+    with suppress(psutil.Error, ValueError):
+        process = psutil.Process(int(pid))
+        # On Linux, psutil adds the boot time to the start time, and the
+        # boot time it reads can move by a second with clock updates.
+        return (
+            abs(process.create_time() - started) < 2
+            and process.status() != psutil.STATUS_ZOMBIE
+        )
+    return False
+
+
+def _live_sessions(state: dict[str, Any]) -> dict[str, Any]:
+    return {
+        pid: session
+        for pid, session in state.get("sessions", {}).items()
+        if _alive(pid, session["started"])
+    }
+
+
+def _prune(state: dict[str, Any]) -> list[int]:
+    """Drop sessions whose server process is gone; return their tab groups."""
+    sessions = state.setdefault("sessions", {})
+    live = _live_sessions(state)
+    dead = [sessions[pid] for pid in sessions if pid not in live]
+    state["sessions"] = live
+    return [s["group"] for s in dead if s.get("group") is not None]
+
+
+def _browser_alive(state: dict[str, Any]) -> bool:
+    if not state.get("ws"):
+        return False
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    url = f"http://{state['host']}:{state['port']}/json/version"
+    with suppress(Exception), opener.open(url, timeout=2) as response:
+        return json.load(response)["webSocketDebuggerUrl"] == state["ws"]
+    return False
+
+
+def _extension_worker(sb: sb_cdp.CDPMethods) -> str | None:
+    """Return the tab-group extension's worker target, loading it if needed."""
+    EXTENSION_DIR.mkdir(parents=True, exist_ok=True)
+    for name, content in EXTENSION_FILES.items():
+        path = EXTENSION_DIR / name
+        if not path.exists() or path.read_text() != content:
+            path.write_text(content)
+
+    def find() -> str | None:
+        targets = _run(
+            sb, sb.driver.connection.send(mycdp.target.get_targets()), 5
+        )
+        return next(
+            (
+                t.target_id
+                for t in targets
+                if t.type_ == "service_worker"
+                and t.url.endswith(f"/{EXTENSION_WORKER}")
+            ),
+            None,
+        )
+
+    worker = find()
+    if worker is None:
+        _run(
+            sb,
+            sb.driver.connection.send(
+                mycdp.extensions.load_unpacked(str(EXTENSION_DIR))
+            ),
+            10,
+        )
+        deadline = time.monotonic() + 5
+        while worker is None and time.monotonic() < deadline:
+            time.sleep(0.1)
+            worker = find()
+    return worker
+
+
+def _call_extension(sb: sb_cdp.CDPMethods, function: str, *args) -> Any:
+    worker = _extension_worker(sb)
+    if worker is None:
+        raise RuntimeError("The tab-group extension did not start.")
+    endpoint = (
+        f"ws://{sb.get_rd_host()}:{sb.get_rd_port()}/devtools/page/{worker}"
+    )
+    expression = f"{function}(...{json.dumps(args)})"
+
+    async def call() -> Any:
+        connection = Connection(endpoint)
+        try:
+            result, exception = await connection.send(
+                mycdp.runtime.evaluate(
+                    expression, await_promise=True, return_by_value=True
+                )
+            )
+        finally:
+            await connection.aclose()
+        if exception:
+            raise RuntimeError(exception.text)
+        return result.value
+
+    return _run(sb, call(), 10)
+
+
+def _group_session_tabs(sb: sb_cdp.CDPMethods) -> None:
+    """Put the session's tabs in its tab group. Best effort."""
+    global _group_id
+
+    if _profile is None or not _tab_ids:
+        return
+    with suppress(Exception):
+        group_id = _call_extension(
+            sb, "groupTabs", _tab_ids, _group_id, LAUNCH_DIR.name or "MCP"
+        )
+        if group_id != _group_id:
+            _group_id = group_id
+            with _lock(_profile):
+                state = _read_state(_profile)
+                if SESSION in state.get("sessions", {}):
+                    state["sessions"][SESSION]["group"] = _group_id
+                    _write_state(_profile, state)
+
+
+def _session_tabs(sb: sb_cdp.CDPMethods) -> list:
+    """Return the session's open tabs, oldest first.
+
+    A session owns the tabs it opened and the tabs that those tabs opened.
+    """
+    targets = _run(
+        sb, sb.driver.connection.send(mycdp.target.get_targets()), 5
+    )
+    pages = {t.target_id: t for t in targets if t.type_ == "page"}
+    owned = [target_id for target_id in _tab_ids if target_id in pages]
+    adopted = False
+    while opened := [
+        target_id
+        for target_id, target in pages.items()
+        if target_id not in owned and target.opener_id in owned
+    ]:
+        owned += opened
+        adopted = True
+    _tab_ids[:] = owned
+    if adopted:
+        _group_session_tabs(sb)
+    _run(sb, sb.driver.update_targets(), 5)
+    tabs = {t.target_id: t for t in sb.driver.tabs}
+    return [tabs[target_id] for target_id in owned if target_id in tabs]
+
+
+def _open_tab(sb: sb_cdp.CDPMethods, url: str):
+    tab = sb.loop.run_until_complete(sb.driver.get(url, new_tab=True))
+    _tab_ids.append(tab.target_id)
+    _group_session_tabs(sb)
+    return tab
 
 
 def _session_usable(sb: sb_cdp.CDPMethods) -> bool:
-    if not _chrome_running(sb):
-        return False
     with suppress(Exception):
-        sb.loop.run_until_complete(
-            asyncio.wait_for(sb.driver.update_targets(), timeout=3)
-        )
-    return bool(sb.driver.tabs)
+        return bool(_session_tabs(sb))
+    return False
 
 
-def _quit(sb: sb_cdp.CDPMethods) -> None:
-    if (
-        sb.driver.config.uses_custom_data_dir
-        and sys.platform != "win32"
-        and _chrome_running(sb)
-    ):
-        # sb.quit() kills Chrome before it writes new cookies to disk,
-        # except on Windows, where it already closes Chrome cleanly.
-        # The timeout covers a Chrome that already exited and never replies.
+def _release(sb: sb_cdp.CDPMethods) -> None:
+    """Disconnect from Chrome and leave it running."""
+    # Browser.stop() terminates the Chrome process it launched, if any.
+    sb.driver._process = None
+    sb.driver._process_pid = None
+    with suppress(Exception):
+        sb.driver.stop()
+
+
+def _quit_shared(sb: sb_cdp.CDPMethods, pid: int | None) -> None:
+    """Close Chrome cleanly, so it writes its cookies to the profile."""
+    with suppress(Exception):
+        _run(sb, sb.driver.connection.send(mycdp.browser.close()), 3)
+    if pid is None or _wait_for_exit(pid, 5):
+        _release(sb)
+    else:
         with suppress(Exception):
-            sb.loop.run_until_complete(
-                asyncio.wait_for(
-                    sb.driver.connection.send(mycdp.browser.close()),
-                    timeout=3,
-                )
-            )
-            time.sleep(0.5)
-    sb.quit()
+            sb.driver.stop()
+
+
+def _wait_for_exit(pid: int, timeout: float) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            if psutil.Process(pid).status() == psutil.STATUS_ZOMBIE:
+                return True
+        except psutil.NoSuchProcess:
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def _start_shared(
+    url: str | None, kwargs: dict[str, Any], profile: str
+) -> int | None:
+    """Join the Chrome running with this profile, or launch it.
+
+    Returns None when this session launched Chrome, else the number of
+    other sessions using the Chrome it joined.
+    """
+    global _sb, _profile, _group_id
+
+    with _lock(profile):
+        state = _read_state(profile)
+        dead_groups = _prune(state)
+        joined = _browser_alive(state)
+        if joined:
+            sb = _attach(state, url)
+        else:
+            sb = _launch_with_retry(url, kwargs, shared=True)
+            dead_groups = []
+            state = {
+                "host": sb.get_rd_host(),
+                "port": sb.get_rd_port(),
+                "ws": sb.driver.websocket_url,
+                "pid": sb.driver._process_pid,
+                "sessions": {},
+            }
+        _sb, _profile, _group_id = sb, profile, None
+        _tab_ids[:] = [sb.page.target_id]
+        _group_session_tabs(sb)
+        if dead_groups:
+            with suppress(Exception):
+                _call_extension(sb, "closeGroups", dead_groups)
+        state["sessions"][SESSION] = {
+            "started": SESSION_STARTED,
+            "group": _group_id,
+        }
+        _write_state(profile, state)
+        return len(state["sessions"]) - 1 if joined else None
+
+
+def _end_session() -> int:
+    """End this server's browser session.
+
+    Chrome keeps running while other sessions use it: only this session's
+    tabs are closed then. Returns the number of those other sessions.
+    """
+    global _sb, _profile, _group_id
+
+    sb, profile = _get_sb(), _profile
+    try:
+        if profile is None:
+            sb.quit()
+            return 0
+        with _lock(profile):
+            tabs = []
+            with suppress(Exception):
+                tabs = _session_tabs(sb)
+            state = _read_state(profile)
+            state.get("sessions", {}).pop(SESSION, None)
+            dead_groups = _prune(state)
+            if state.get("ws") != sb.driver.websocket_url:
+                _release(sb)
+                return 0
+            if not state["sessions"]:
+                _quit_shared(sb, state.get("pid"))
+                _state_path(profile).unlink(missing_ok=True)
+                return 0
+            with suppress(Exception):
+                for tab in tabs:
+                    _run(
+                        sb,
+                        sb.driver.connection.send(
+                            mycdp.target.close_target(tab.target_id)
+                        ),
+                        3,
+                    )
+                if dead_groups:
+                    _call_extension(sb, "closeGroups", dead_groups)
+            _release(sb)
+            _write_state(profile, state)
+            return len(state["sessions"])
+    finally:
+        _sb, _profile, _group_id = None, None, None
+        _tab_ids.clear()
 
 
 def handle_sb_errors(func):
@@ -248,6 +660,13 @@ def start_browser(
             the same profile name. If omitted, the "default" profile is
             used. Only pass a name when the user asks for another profile.
             Letters, digits, "_" and "-" only.
+            Chrome runs a profile once: when another session (another MCP
+            server process, e.g. another agent conversation) already uses
+            the profile, this session joins that browser instead of
+            launching one. It then opens its own tab, shares the profile's
+            cookies and storage with the other sessions, and the other
+            launch options of this call do not apply. Sessions that ask for
+            different profiles get different browsers.
 
         blank_profile: Use a temporary, empty profile that is deleted on
             close, instead of a persistent one. Defaults to False. Only pass
@@ -269,8 +688,15 @@ def start_browser(
         If a browser session is already running, this tool does not launch
         another browser and instead returns a message indicating that the
         existing session is active. If that browser was closed outside of
-        close_browser (Chrome quit, or all its windows closed), the old
-        session is cleaned up and a new browser is launched.
+        close_browser (Chrome quit, or all the session's tabs closed), the
+        old session is cleaned up and a new session is started.
+
+    Tabs:
+        Each session works in its own tabs: the tab it starts with, the
+        tabs it opens with manage_tabs, and the tabs those tabs open.
+        With a persistent profile, the session's tabs are kept together in
+        a tab group named after the folder the MCP server was started from.
+        Tools never see or act on the tabs of other sessions.
 
     Environment requirements:
         The MCP runtime must have a compatible Chrome or Chromium browser
@@ -322,40 +748,31 @@ def start_browser(
     if profile:
         kwargs["user_data_dir"] = str(PROFILES_DIR / profile)
 
-    started = (
+    others: int | None = None
+    try:
+        if profile:
+            others = _start_shared(url, kwargs, profile)
+        else:
+            _sb = _launch_with_retry(url, kwargs)
+            _tab_ids[:] = [_sb.page.target_id]
+    except Exception as e:
+        return (
+            f"Error starting browser: "
+            f"{e.__class__.__name__} - {str(e).strip()}"
+        )
+
+    if others is not None:
+        return (
+            f"Joined the browser already running with profile {profile!r} "
+            f"and opened this session's tab (url={url!r}). The browser is "
+            f"shared with {others} other session(s), so the launch options "
+            f"of this call do not apply."
+        )
+    return (
         f"Started Pure CDP Mode browser "
         f"(url={url!r}, headless={headless}, "
         f"use_chromium={use_chromium}, profile={profile!r})"
     )
-
-    try:
-        _sb = _launch(url, kwargs)
-        return started
-    except Exception:
-        # Retry once if the first launch attempt fails.
-        # (A retry helped when testing on Glama's MCP Inspector.)
-        # If it fails again, then we'll return the error from
-        # the 2nd attempt. (The first error doesn't matter here.)
-        try:
-            if _sb is not None:
-                try:
-                    _sb.quit()
-                except Exception:
-                    pass
-                _sb = None
-            _sb = _launch(url, kwargs)
-            return started
-        except Exception as e:
-            if _sb is not None:
-                try:
-                    _sb.quit()
-                except Exception:
-                    pass
-                _sb = None
-            return (
-                f"Error starting browser: "
-                f"{e.__class__.__name__} - {str(e).strip()}"
-            )
 
 
 @mcp.tool(
@@ -379,23 +796,28 @@ def close_browser() -> str:
     start_browser call with that profile. If browser automation is
     needed afterward, start a new session with start_browser.
 
+    When other sessions still use the same browser (same profile), only
+    this session's tabs are closed and the browser keeps running; the last
+    session to close quits the browser.
+
     This operation is safe to call when no browser session is active.
     """
-    global _sb
-
     if _sb is None:
         return "No browser session is currently running."
 
     try:
-        _quit(_sb)
+        others = _end_session()
     except Exception as e:
         return (
             "Error calling `quit()` on the browser session: "
             f"{e.__class__.__name__} - {str(e).strip()}"
         )
-    finally:
-        _sb = None
 
+    if others:
+        return (
+            f"Closed this session's tabs. The browser stays open for "
+            f"{others} other session(s) using the same profile."
+        )
     return "The browser session was closed."
 
 
@@ -432,6 +854,11 @@ def get_page_info() -> dict[str, Any]:
         - title: The current document title.
         - origin: The current page origin (scheme, host, and port).
         - user_agent: The browser's current User-Agent string.
+        - profile: The persistent profile in use, or None for a temporary
+          one.
+        - browser_pid: The process ID of the browser.
+        - browser_sessions: How many sessions, this one included, share
+          the browser.
 
     Tool selection:
         - Need URL, title, origin, or User-Agent -> use get_page_info.
@@ -452,13 +879,21 @@ def get_page_info() -> dict[str, Any]:
         return {"running": False}
 
     try:
-        return {
+        info = {
             "running": True,
             "url": _sb.get_current_url(),
             "title": _sb.get_title(),
             "origin": _sb.get_origin(),
             "user_agent": _sb.get_user_agent(),
+            "profile": _profile,
+            "browser_pid": _sb.driver._process_pid,
+            "browser_sessions": 1,
         }
+        if _profile:
+            state = _read_state(_profile)
+            info["browser_pid"] = state.get("pid")
+            info["browser_sessions"] = len(_live_sessions(state))
+        return info
     except Exception as e:
         return {
             "running": False,
@@ -1831,21 +2266,27 @@ def manage_tabs(
     tab_index: int | None = None,
     switch_to: bool = True,
 ) -> str | list[dict[str, Any]]:
-    """Manage browser tabs, including opening new ones.
+    """Manage this session's browser tabs, including opening new ones.
 
     Use this for listing, opening, switching, or closing tabs.
     Use `open_url` and `manage_history` for navigation within the active tab.
 
+    A session only sees and acts on its own tabs: the tab it started with,
+    the tabs it opened, and the tabs those tabs opened (popups, links with
+    target="_blank"). Tabs of other sessions sharing the browser are left
+    alone.
+
     Args:
         action:
-            - "list_tabs": Return each tab's index, URL, and title.
-              Use this to find the tab_index for "switch_to_tab".
+            - "list_tabs": Return each tab's index, URL, title, and whether
+              it is the active tab. Use this to find the tab_index for
+              "switch_to_tab".
             - "open_new_tab": Open a new tab, optionally navigating to `url`.
             - "switch_to_tab": Switch to the tab at tab_index from "list_tabs".
             - "switch_to_newest_tab": Switch to the newest tab.
-            - "close_active_tab": Close the active tab. This action must be
-              followed by a 'manage_tabs' action that switches to a new
-              tab, such as "switch_to_tab" or "switch_to_newest_tab".
+            - "close_active_tab": Close the active tab and switch to the
+              newest remaining tab. The session's only tab cannot be closed:
+              use close_browser to end the session.
 
         url: URL for "open_new_tab". If not provided, "about:blank" is used.
 
@@ -1864,14 +2305,15 @@ def manage_tabs(
         @handle_sb_errors will propagate the exception as an error message.
     """
     sb = _get_sb()
+    tabs = _session_tabs(sb)
 
     if action == "list_tabs":
-        tabs = sb.get_tabs()
         return [
             {
                 "index": i,
-                "url": getattr(t, "url", None),
-                "title": getattr(t, "title", None),
+                "url": t.target.url,
+                "title": t.target.title,
+                "active": t.target_id == sb.page.target_id,
             }
             for i, t in enumerate(tabs)
         ]
@@ -1879,7 +2321,9 @@ def manage_tabs(
     if action == "open_new_tab":
         if not url:
             url = "about:blank"
-        sb.open_new_tab(url=url, switch_to=switch_to)
+        tab = _open_tab(sb, url)
+        if switch_to:
+            sb.switch_to_tab(tab)
         return f"Opened new tab (url={url!r}, switch_to={switch_to})"
 
     if action == "switch_to_tab":
@@ -1888,8 +2332,6 @@ def manage_tabs(
                 "Error: action='switch' requires tab_index "
                 "(see action='list')."
             )
-
-        tabs = sb.get_tabs()
 
         if tab_index < 0 or tab_index >= len(tabs):
             return (
@@ -1901,12 +2343,21 @@ def manage_tabs(
         return f"Switched to tab {tab_index}"
 
     if action == "switch_to_newest_tab":
-        sb.switch_to_newest_tab()
+        sb.switch_to_tab(tabs[-1])
         return "Switched to newest tab."
 
     if action == "close_active_tab":
+        remaining = [t for t in tabs if t.target_id != sb.page.target_id]
+        if not remaining:
+            return (
+                "Error: this is the session's only tab. "
+                "Use close_browser to end the session."
+            )
         sb.close_active_tab()
-        return "Closed active tab."
+        with suppress(ValueError):
+            _tab_ids.remove(sb.page.target_id)
+        sb.switch_to_tab(remaining[-1])
+        return f"Closed active tab. Switched to tab {len(remaining) - 1}."
 
     return (
         f"Error: unknown action '{action}'. Use 'list_tabs', 'open_new_tab', "
@@ -2122,14 +2573,9 @@ def run_javascript(expression: str) -> Any:
 
 
 def _cleanup_browser():
-    global _sb
-
     if _sb is not None:
-        try:
-            _quit(_sb)
-        except Exception:
-            pass
-        _sb = None
+        with suppress(Exception):
+            _end_session()
 
 
 def main():
