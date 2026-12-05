@@ -73,6 +73,7 @@ import mycdp
 import os
 import psutil
 import re
+import subprocess
 import sys
 import time
 import urllib.request
@@ -185,17 +186,18 @@ def _run(sb: sb_cdp.CDPMethods, coro, timeout: float | None = None):
 
 
 @contextmanager
-def _own_process_group():
-    # SeleniumBase starts Chrome in the MCP server's process group, so a
-    # Ctrl+C or group kill aimed at this server would also stop a Chrome
-    # that other sessions still use: start it in a session of its own.
-    if sys.platform == "win32":
-        yield
-        return
+def _chrome_outliving_server():
+    # SeleniumBase starts Chrome as an asyncio subprocess of this server:
+    # asyncio kills it once its subprocess transport is garbage collected,
+    # and a Ctrl+C or group kill aimed at this server also reaches it. A
+    # Chrome that other sessions use must outlive this server, so start it
+    # with Popen, in a session of its own (POSIX).
     original = asyncio.create_subprocess_exec
 
-    async def create_subprocess_exec(*args, **kwargs):
-        return await original(*args, start_new_session=True, **kwargs)
+    async def create_subprocess_exec(program, *args, **kwargs):
+        return subprocess.Popen(
+            [program, *args], start_new_session=True, **kwargs
+        )
 
     asyncio.create_subprocess_exec = create_subprocess_exec
     try:
@@ -207,7 +209,7 @@ def _own_process_group():
 def _launch(
     url: str | None, kwargs: dict[str, Any], shared: bool = False
 ) -> sb_cdp.CDPMethods:
-    with _own_process_group() if shared else nullcontext():
+    with _chrome_outliving_server() if shared else nullcontext():
         sb = sb_cdp.Chrome(url, **kwargs)
     if not kwargs["headless"]:
         sb.maximize()
@@ -458,18 +460,23 @@ def _quit_shared(sb: sb_cdp.CDPMethods, pid: int | None) -> None:
     """Close Chrome cleanly, so it writes its cookies to the profile."""
     with suppress(Exception):
         _run(sb, sb.driver.connection.send(mycdp.browser.close()), 3)
-    exited = True
-    if pid is not None:
-        with suppress(psutil.NoSuchProcess):
-            try:
-                psutil.Process(pid).wait(timeout=5)
-            except psutil.TimeoutExpired:
-                exited = False
-    if exited:
+    if pid is None or _wait_for_exit(pid, 5):
         _release(sb)
     else:
         with suppress(Exception):
             sb.driver.stop()
+
+
+def _wait_for_exit(pid: int, timeout: float) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            if psutil.Process(pid).status() == psutil.STATUS_ZOMBIE:
+                return True
+        except psutil.NoSuchProcess:
+            return True
+        time.sleep(0.1)
+    return False
 
 
 def _start_shared(
