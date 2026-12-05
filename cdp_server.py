@@ -287,8 +287,10 @@ def _write_state(profile: str, state: dict[str, Any]) -> None:
 def _alive(pid: str, started: float) -> bool:
     with suppress(psutil.Error, ValueError):
         process = psutil.Process(int(pid))
+        # On Linux, psutil adds the boot time to the start time, and the
+        # boot time it reads can move by a second with clock updates.
         return (
-            process.create_time() == started
+            abs(process.create_time() - started) < 2
             and process.status() != psutil.STATUS_ZOMBIE
         )
     return False
