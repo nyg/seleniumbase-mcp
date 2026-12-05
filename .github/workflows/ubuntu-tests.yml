@@ -42,3 +42,6 @@ jobs:
 
       - name: Test MCP servers
         run: uv run python tests/test_mcp.py
+
+      - name: Test Pure CDP Mode sessions sharing a browser
+        run: uv run python tests/test_cdp_sessions.py

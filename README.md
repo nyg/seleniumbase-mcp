@@ -223,11 +223,12 @@ in the loop at all. Reference:
 - **Captcha solving isn't universal.** `solve_captcha` handles supported
   challenge types (e.g. Cloudflare Turnstile in the SeleniumBase demo
   app); it isn't a guaranteed bypass for arbitrary CAPTCHAs.
-- **Session teardown.** `sb.quit()` (used by `close_browser`) is the
-  documented way to end a session; the browser also auto-closes if the
-  process exits without it.
+- **Session teardown.** `close_browser` ends the session, and the server also ends it when its process exits normally (the client disconnects). A browser left running by a killed server is joined by the next session that asks for its profile.
 - **Persistent profiles.** Every session uses a persistent browser profile in `$XDG_DATA_HOME/advanced-web-search/profiles/<name>` (`~/.local/share/advanced-web-search/profiles/<name>` by default), so cookies, localStorage, cache and history survive `close_browser`. Without `profile`, the `default` profile is used. `start_browser(blank_profile=True)`, `incognito=True` or `guest=True` use a temporary profile that is deleted on close.
 - **Visible, maximized window.** `headless` defaults to `False` on every OS, and a visible window is maximized right after launch.
+- **One browser per profile, shared by sessions.** Each MCP client connection (for example each Claude Code conversation) runs its own server process, and Chrome can run a profile only once. When a session asks for a profile that another session already uses, it joins that Chrome instead of launching one: the launch options of its `start_browser` call do not apply, and the sessions share the profile's cookies and storage. Sessions that ask for different profiles get different Chromes. The running Chrome and its sessions are recorded in `$XDG_CACHE_HOME/advanced-web-search/browsers/<profile>.json`, behind a file lock. Chrome runs in its own process group, so it survives the exit or group kill of the session that launched it.
+- **Tabs per session, grouped like Claude in Chrome.** A session only sees and drives its own tabs: the tab it starts with, the tabs it opens with `manage_tabs`, and the tabs those tabs open. With a persistent profile, the session's tabs sit in a tab group of their own, titled with the name of the folder the server was started from. Grouping needs the Chrome extension API, so the server loads a small unpacked extension (`SeleniumBase MCP tab groups`, written to `$XDG_CACHE_HOME/advanced-web-search/tab-groups-extension`) into the profile through the CDP `Extensions.loadUnpacked` command; if that fails, tabs stay ungrouped and everything else works.
+- **Closing a shared browser.** `close_browser` closes the session's tabs and leaves Chrome running while other sessions use it; the last session to close quits Chrome. A session whose server process dies without closing stops counting as a user of the browser, and the next session that joins or closes the browser closes its tabs.
 
 ---
 
