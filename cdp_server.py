@@ -224,7 +224,26 @@ def _launch_with_retry(
         # (A retry helped when testing on Glama's MCP Inspector.)
         # If it fails again, then we'll raise the error from
         # the 2nd attempt. (The first error doesn't matter here.)
+        _stop_launched_chrome(kwargs.get("user_data_dir"))
         return _launch(url, kwargs, shared)
+
+
+def _stop_launched_chrome(user_data_dir: str | None) -> None:
+    """Stop the Chrome that a failed launch left running on a profile.
+
+    It holds the profile, so another Chrome launched on that profile would
+    hand over to it and exit.
+    """
+    if not user_data_dir:
+        return
+    flag = f"--user-data-dir={os.path.abspath(user_data_dir)}"
+    browsers = []
+    for child in psutil.Process().children():
+        with suppress(psutil.Error):
+            if flag in child.cmdline():
+                child.terminate()
+                browsers.append(child)
+    psutil.wait_procs(browsers, timeout=5)
 
 
 def _attach(state: dict[str, Any], url: str | None) -> sb_cdp.CDPMethods:
